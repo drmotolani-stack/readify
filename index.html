@@ -200,6 +200,8 @@ let isPaused = false;
 let sessionId = 0;
 let usingCleanText = false;
 let currentBookName = "";
+let cleaningCheckpointKey = "";
+let cleaningInProgress = false;
 let currentAudio = null;
 let ttsAbortController = null;
 let ttsFallbackForSession = false;
@@ -225,10 +227,17 @@ const aiStatus = $("aiStatus");
 
 function loadVoices() {
   const all = speechSynthesis.getVoices();
-  voices = all.filter(v => /^en(-|$)/i.test(v.lang));
-
+  // Exactly the three approved non-AI voices. No Samantha, Zarvox or other system voices.
+  const allowed = all.filter(v => {
+    const n = v.name.trim().toLowerCase();
+    const lang = (v.lang || "").toLowerCase();
+    return (n === "google us english" && lang.startsWith("en-us")) ||
+      (n === "google uk english female" && lang.startsWith("en-gb")) ||
+      (n === "google uk english male" && lang.startsWith("en-gb"));
+  });
+  voices = allowed;
+  const previousChoice = voiceSelect.value;
   voiceSelect.innerHTML = "";
-
   const geminiGroup = document.createElement("optgroup");
   geminiGroup.label = "Gemini AI voices";
   GEMINI_VOICES.forEach(name => {
@@ -238,21 +247,19 @@ function loadVoices() {
     geminiGroup.appendChild(option);
   });
   voiceSelect.appendChild(geminiGroup);
-
-  const browserGroup = document.createElement("optgroup");
-  browserGroup.label = "Browser voices (fallback)";
-  voices.forEach((voice, index) => {
-    const option = document.createElement("option");
-    option.value = `browser:${index}`;
-    option.textContent = `${voice.name} (${voice.lang})`;
-    browserGroup.appendChild(option);
-  });
-
-  if (voices.length) voiceSelect.appendChild(browserGroup);
-
-  if (!voiceSelect.value || !voiceSelect.value.startsWith("gemini:")) {
-    voiceSelect.value = "gemini:Kore";
+  if (voices.length) {
+    const browserGroup = document.createElement("optgroup");
+    browserGroup.label = "Google voices (fallback)";
+    voices.forEach((voice, index) => {
+      const option = document.createElement("option");
+      option.value = `browser:${index}`;
+      option.textContent = `${voice.name} (${voice.lang})`;
+      browserGroup.appendChild(option);
+    });
+    voiceSelect.appendChild(browserGroup);
   }
+  const exists = [...voiceSelect.options].some(o => o.value === previousChoice);
+  voiceSelect.value = exists ? previousChoice : "gemini:Kore";
   selectedVoice = voices[0] || null;
 }
 
@@ -275,6 +282,8 @@ documentFile.addEventListener("change", async event => {
 
   stopReading();
   currentBookName = file.name.replace(/\.(pdf|docx|epub)$/i, "");
+  cleaningCheckpointKey = `readify-clean-v2:${file.name}:${file.size}:${file.lastModified}`;
+  cleaningInProgress = false;
   $("fileName").textContent = file.name;
   $("readerTitle").textContent = currentBookName;
   $("loadingStatus").textContent = "Preparing document...";
@@ -518,51 +527,75 @@ async function callAI(text, providerHint = "auto") {
   return data;
 }
 
+function readCleaningCheckpoint() {
+  try {
+    const raw = localStorage.getItem(cleaningCheckpointKey);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+
+function saveCleaningCheckpoint(checkpoint) {
+  try { localStorage.setItem(cleaningCheckpointKey, JSON.stringify(checkpoint)); }
+  catch (error) { console.warn("Could not save cleaning progress:", error); }
+}
+
 aiButton.addEventListener("click", async () => {
-  if (!originalText || aiButton.disabled) return;
+  if (!originalText || aiButton.disabled || cleaningInProgress) return;
   stopReading();
+  cleaningInProgress = true;
   aiButton.disabled = true;
-  aiButton.textContent = "AI processing...";
+  aiButton.textContent = "Cleaning...";
   aiStatus.classList.add("visible");
-  const chunks = makeChunks(originalText, 2500);
-  const cleanedParts = [];
-  const detectedChapters = [];
-  const notes = [];
-  let providerHint = "auto";
+
+  const chunks = makeChunks(originalText, 1100);
+  const fingerprint = `${originalText.length}:${originalText.slice(0,160)}:${originalText.slice(-160)}`;
+  let checkpoint = readCleaningCheckpoint();
+  if (!checkpoint || checkpoint.fingerprint !== fingerprint || checkpoint.total !== chunks.length) {
+    checkpoint = { fingerprint, total: chunks.length, completed: {}, chapters: [], notes: [], providerHint: "auto" };
+  }
+  const completedCount = Object.keys(checkpoint.completed).length;
   try {
     for (let i = 0; i < chunks.length; i++) {
-      aiStatus.textContent = `Cleaning section ${i+1} of ${chunks.length} · ${providerHint === "auto" ? "Groq with Gemini fallback" : providerHint}...`;
-      const response = await callAI(chunks[i], providerHint);
+      if (checkpoint.completed[i]) continue;
+      aiStatus.textContent = `Cleaning section ${i+1} of ${chunks.length}. ${Object.keys(checkpoint.completed).length} saved. You can resume if a provider becomes unavailable.`;
+      const response = await callAI(chunks[i], checkpoint.providerHint || "auto");
       const result = response.result;
-      cleanedParts.push(result.cleanedText.trim());
-      if (response.provider === "Gemini") providerHint = "Gemini";
-      if (Array.isArray(result.chapters)) detectedChapters.push(...result.chapters);
-      if (result.notes) notes.push(result.notes);
-      if (i < chunks.length - 1) await new Promise(resolve => setTimeout(resolve, 900));
+      checkpoint.completed[i] = result.cleanedText.trim();
+      if (response.provider === "Gemini") checkpoint.providerHint = "Gemini";
+      if (Array.isArray(result.chapters)) checkpoint.chapters.push(...result.chapters);
+      if (result.notes) checkpoint.notes.push(result.notes);
+      saveCleaningCheckpoint(checkpoint); // Persist each successful section immediately.
+      aiStatus.textContent = `Saved ${Object.keys(checkpoint.completed).length} of ${chunks.length} sections.`;
+      await new Promise(resolve => setTimeout(resolve, 1400));
     }
-    const finalText = cleanedParts.join("\n\n").trim();
-    if (!finalText) throw new Error("AI returned no cleaned text.");
+
+    const finalText = chunks.map((_, i) => checkpoint.completed[i] || "").join("\n\n").trim();
+    if (!finalText || Object.keys(checkpoint.completed).length !== chunks.length) {
+      throw new Error("Some sections remain unfinished. Press Resume cleaning to continue.");
+    }
     cleanedText = finalText;
     usingCleanText = true;
     sentences = splitIntoSentences(cleanedText);
-    cleanedChapters = mapAIChapters(detectedChapters, cleanedText, sentences);
+    cleanedChapters = mapAIChapters(checkpoint.chapters, cleanedText, sentences);
     chapters = cleanedChapters.length ? cleanedChapters : detectChapters(sentences);
     currentIndex = 0;
-    renderChapters();
-    updateUI();
+    renderChapters(); updateUI();
     $("cleanMode").disabled = false;
     $("originalMode").disabled = false;
     $("cleanMode").classList.add("selected");
     $("originalMode").classList.remove("selected");
-    aiStatus.textContent = `Done. Cleaned ${chunks.length} section(s) using ${providerHint === "auto" ? "Groq/Gemini" : providerHint}. ${chapters.length} chapter marker(s) available.` +
-      (notes.length ? " Some extraction uncertainties were flagged; review the text before relying on it." : "");
+    aiStatus.textContent = `Complete. All ${chunks.length} sections cleaned and saved. ${chapters.length} chapter marker(s) available.`;
     $("speechStatus").textContent = "AI-cleaned version ready.";
   } catch(error) {
     console.error(error);
-    aiStatus.textContent = "AI processing failed: " + error.message + " Your original extracted text is still available.";
+    const done = Object.keys(checkpoint.completed).length;
+    aiStatus.textContent = `Paused after saving ${done} of ${chunks.length} sections. ${error.message} Your progress is saved. Press Resume cleaning to continue.`;
+    aiButton.textContent = "↻ Resume cleaning";
   } finally {
+    cleaningInProgress = false;
     aiButton.disabled = false;
-    aiButton.textContent = "✨ Clean & Organise with AI";
+    if (Object.keys(checkpoint.completed).length === chunks.length) aiButton.textContent = "✓ Cleaning complete";
+    else if (!aiButton.textContent.includes("Resume")) aiButton.textContent = "✨ Clean & Organise with AI";
   }
 });
 
@@ -758,7 +791,7 @@ function speakSentence(mySession) {
   updateUI();
 
   const choice = voiceSelect.value || "gemini:Kore";
-  if (choice.startsWith("browser:") || ttsFallbackForSession) {
+  if (choice.startsWith("browser:")) {
     speakBrowserSentence(mySession);
   } else {
     speakGeminiSentence(mySession, choice.slice("gemini:".length));
@@ -817,17 +850,26 @@ async function getGeminiAudio(text, voice, mySession) {
   const controller = new AbortController();
   ttsAbortController = controller;
 
-  const response = await fetch(`${AI_ENDPOINT}tts`, {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({text, voice}),
-    signal: controller.signal
-  });
-
-  const data = await response.json();
-  if (!response.ok || !data.audioBase64) {
-    throw new Error(data.error || data.details || "Gemini voice request failed.");
+  let data = null;
+  let lastError = "Gemini voice request failed.";
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch(`${AI_ENDPOINT}tts`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({text, voice}),
+        signal: controller.signal
+      });
+      data = await response.json().catch(() => ({}));
+      if (response.ok && data.audioBase64) break;
+      lastError = data.error || data.details || `Gemini request failed (${response.status}).`;
+    } catch (error) {
+      if (error.name === "AbortError") throw error;
+      lastError = error.message;
+    }
+    if (attempt < 3) await new Promise(resolve => setTimeout(resolve, attempt * 1500));
   }
+  if (!data || !data.audioBase64) throw new Error(lastError);
   if (mySession !== sessionId) throw new DOMException("Playback changed", "AbortError");
 
   const audioUrl = `data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`;
@@ -857,7 +899,7 @@ async function speakGeminiSentence(mySession, voice) {
       await new Promise((resolve, reject) => {
         const audio = new Audio(audioUrl);
         currentAudio = audio;
-        audio.playbackRate = Number(speedSelect.value);
+        audio.playbackRate = Math.min(Number(speedSelect.value), 1.5);
 
         audio.onended = () => {
           if (currentAudio === audio) currentAudio = null;
@@ -881,10 +923,10 @@ async function speakGeminiSentence(mySession, voice) {
     if (error.name === "AbortError" || mySession !== sessionId) return;
 
     console.error("Gemini TTS error:", error);
-    ttsFallbackForSession = true;
-    $("speechStatus").textContent =
-      "Gemini voice unavailable. Switching to browser voice for the rest of this session.";
-    speakBrowserSentence(mySession);
+    isPlaying = false;
+    isPaused = false;
+    playBtn.textContent = "Retry Gemini";
+    $("speechStatus").textContent = `Gemini narration stopped: ${error.message}. No browser voice was substituted. Press Play to retry or select one of the three Google voices yourself.`;
   }
 }
 
@@ -946,7 +988,7 @@ function jumpTo(index) {
 
 speedSelect.addEventListener("change", () => {
   if (currentAudio) {
-    currentAudio.playbackRate = Number(speedSelect.value);
+    currentAudio.playbackRate = Math.min(Number(speedSelect.value), 1.5);
   } else if (isPlaying && voiceSelect.value.startsWith("browser:")) {
     startFrom(currentIndex);
   }
